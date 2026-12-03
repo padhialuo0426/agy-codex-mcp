@@ -158,6 +158,12 @@ export class State {
     return row.seq;
   }
 
+  eventsForAgent(id: string, after: number, limit = 200) {
+    return this.db.prepare(`SELECT seq,agent_id,generation,kind,text,question_id,at
+      FROM events WHERE agent_id = ? AND seq > ? ORDER BY seq LIMIT ?`)
+      .all(id, after, limit) as unknown as AgentEvent[];
+  }
+
   recentForAgents(ids: string[], after: number, limit: number) {
     const filter = ids.length ? ` AND agent_id IN (${ids.map(() => "?").join(",")})` : "";
     const rows = this.db.prepare(`SELECT seq,agent_id,generation,kind,text,question_id,at

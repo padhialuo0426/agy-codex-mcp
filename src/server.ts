@@ -50,13 +50,13 @@ function makeProgress(
 }
 
 function createServer() {
-  const server = new McpServer({ name: "agy-codex-mcp", version: "0.4.0" }, {
-    instructions: "Delegate coding tasks to local Codex without manual approvals or polling loops. Call codex_run (use wait_seconds: 0 for background proxies or default wait_seconds: 90 for short synchronous tasks; if still active, returns still_running: true with watch_command and recommended_notification_timeout_seconds — NEVER poll in a loop; run watch_command via a background shell task for zero-token reactive wakeup). Use input_patch_file (absolute path) for patch files; input_patch accepts raw Git diff strings only. Worktree results automatically save full untruncated patches to changes.patch_file (or custom output_patch_path via codex_manage(action: 'changes')). Use codex_send to answer ask_parent questions (mode: 'answer' or 'auto'), steer live turns (mode: 'steer' or 'auto'), or follow up. Use codex_manage for status, list, changes, interrupt, close, and cleanup. Discover models with codex_models when requested.",
+  const server = new McpServer({ name: "agy-codex-mcp", version: "0.5.0" }, {
+    instructions: "Delegate coding tasks to local Codex without manual approvals, background shell watchers, or short-interval polling. Call codex_run (waits up to wait_seconds <= 120; returns result and diff when done, or still_running: true with cursor and next_action). For long tasks, keep awaiting reactively in-memory via codex_manage({ action: 'await', agent_id, after_seq, wait_seconds: 60 }) — wakes immediately on report_to_parent, ask_parent, or completion, and returns live activity cleanly on timeout (capped at 120s so MCP calls never hit host 180s deadlines). Use input_patch_file (absolute path) for patch files; input_patch accepts raw Git diff strings only. Worktree results automatically save full untruncated patches to changes.patch_file (or custom output_patch_path via codex_manage(action: 'changes')). Use codex_send to answer ask_parent questions (mode: 'answer' or 'auto'), steer live turns (mode: 'steer' or 'auto'), or follow up. Use codex_manage for await, status, list, changes, interrupt, close, and cleanup. Discover models with codex_models when requested.",
   });
 
   server.registerTool("codex_run", {
     title: "Run Codex subagent",
-    description: "Start a new Codex agent (supply workspace) or continue an existing one (supply agent_id). Waits up to wait_seconds before returning still_running: true with a zero-polling watch_command (pass wait_seconds: 0 for immediate background return). Ephemeral sessions auto-close after delivery unless keep_session: true is set.",
+    description: "Start a new Codex agent (supply workspace) or continue an existing one (supply agent_id). Waits up to wait_seconds (max 120s) via in-memory MCP events before returning still_running: true and cursor. Ephemeral sessions auto-close after delivery unless keep_session: true is set.",
     inputSchema: z.strictObject({
       agent_id: agent.optional().describe("Existing agent ID to continue instead of spawning a new one."),
       workspace: limit(4_096).optional().describe("Absolute project or work-copy directory. Required when agent_id is omitted."),
@@ -71,9 +71,9 @@ function createServer() {
       input_patch: z.string().min(1).max(120_000).optional().describe("Raw Git diff string (NOT a file path; use input_patch_file for patch files)."),
       input_patch_file: limit(4_096).optional().describe("Absolute path to a local Git patch file to apply when creating a worktree (no 120KB inline limit)."),
       fork_from: agent.optional().describe("Fork context from a settled agent in the same workspace (requires keep_session: true on the source agent)."),
-      background: z.boolean().default(false).describe("Return immediately with agent_id and watch_command (equivalent to wait_seconds: 0)."),
+      background: z.boolean().default(false).describe("Return immediately with agent_id and cursor (equivalent to wait_seconds: 0)."),
       keep_session: z.boolean().optional().describe("Keep the Codex thread alive after delivery for multi-turn follow-ups. Defaults to false for new runs."),
-      wait_seconds: z.number().int().min(0).max(300).default(90).describe("Seconds to wait synchronously before returning still_running: true and watch_command (0 = immediate return). Does NOT kill running scripts."),
+      wait_seconds: z.number().int().min(0).max(120).default(90).describe("Seconds to wait synchronously (0 = immediate return, max 120s) before returning still_running: true and cursor for codex_manage(action: 'await'). Does NOT kill running scripts."),
       max_turn_seconds: z.number().int().min(1).max(14_400).optional().describe("Hard execution deadline in seconds for this turn. When exceeded, the turn is interrupted and child scripts are terminated."),
       question_timeout_seconds: z.number().int().min(1).max(3_600).optional().describe("Seconds to wait for an ask_parent answer before expiring (defaults to server setting, 900s)."),
     }),
@@ -88,23 +88,26 @@ function createServer() {
       text: limit(6_000),
       mode: z.enum(["auto", "answer", "steer", "followup"]).default("auto"),
       wait: z.boolean().default(false).describe("Wait for completion after answering or starting a follow-up."),
-      wait_seconds: z.number().int().min(0).max(300).default(90).describe("Seconds to wait synchronously when wait is true."),
+      wait_seconds: z.number().int().min(0).max(120).default(90).describe("Seconds to wait synchronously when wait is true (max 120s)."),
     }),
     annotations: localWrite,
   }, (args, ctx) => result(() => agents.send(args, ctx.mcpReq.signal, makeProgress(ctx, args.wait_seconds))));
 
   server.registerTool("codex_manage", {
     title: "Manage Codex subagents",
-    description: "Inspect live status/activity and recent events (status), list recent agents (list), read worktree diff/patch_file (changes), interrupt a turn (interrupt), close an agent (close), or purge old persisted threads/worktrees/patches (cleanup).",
+    description: "Await next report/question/completion via in-memory MCP events (await), inspect one-off status (status), list recent agents (list), read worktree diff/patch_file (changes), interrupt a turn (interrupt), close an agent (close), or purge old persisted threads/worktrees/patches (cleanup).",
     inputSchema: z.strictObject({
-      action: z.enum(["status", "list", "changes", "interrupt", "close", "cleanup"]),
+      action: z.enum(["await", "status", "list", "changes", "interrupt", "close", "cleanup"]),
       agent_id: agent.optional(),
+      after_seq: z.number().int().min(0).default(0).optional().describe("Event cursor from previous codex_run/codex_send/await response for action='await'."),
+      wait_seconds: z.number().int().min(0).max(120).default(60).optional().describe("Max seconds to block waiting for events on action='await' (default 60s, max 120s). Returns immediately on report, needs_input, or terminal state."),
+      include_reports: z.boolean().default(true).optional().describe("Whether action='await' wakes immediately on interim report_to_parent events."),
       path: limit(2_000).optional().describe("Optional relative path filter for action='changes'."),
       output_patch_path: limit(4_096).optional().describe("Optional absolute file path to write the full untruncated Git patch for action='changes'."),
       limit: z.number().int().min(1).max(50).default(20).optional().describe("Max agents for action='list'."),
     }),
     annotations: localWrite,
-  }, (args) => result(() => agents.manage(args)));
+  }, (args, ctx) => result(() => agents.manage(args, ctx.mcpReq.signal, args.action === "await" ? makeProgress(ctx, args.wait_seconds ?? 60) : undefined)));
 
   server.registerTool("codex_models", {
     title: "List available Codex models",

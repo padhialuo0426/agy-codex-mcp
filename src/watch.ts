@@ -1,4 +1,6 @@
 import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { buildWatchCommand, streamPath, streamsDir, type AgentActivity, type StreamEvent } from "./streams.js";
 
@@ -35,6 +37,21 @@ function readEvents(file: string): StreamEvent[] {
   return events;
 }
 
+function readAgentFromDb(stateDir: string, agentId: string): { status: string; settled: number; generation: number; last?: string; worktree?: { path: string }; last_changes?: unknown } | undefined {
+  const dbPath = join(stateDir, "agents.sqlite");
+  if (!existsSync(dbPath)) return undefined;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const row = db.prepare("SELECT data FROM agents WHERE id = ?").get(agentId) as { data: string } | undefined;
+    return row ? JSON.parse(row.data) : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    try { db?.close(); } catch { /* Ignore close failure. */ }
+  }
+}
+
 const TERMINAL = new Set(["completed", "failed", "interrupted", "closed"]);
 
 function evaluate(
@@ -45,7 +62,19 @@ function evaluate(
 ): Record<string, unknown> | undefined {
   const file = streamPath(stateDir, agentId);
   const events = readEvents(file);
-  if (events.length === 0) return undefined;
+  if (events.length === 0) {
+    const dbAgent = readAgentFromDb(stateDir, agentId);
+    if (!dbAgent && existsSync(join(stateDir, "agents.sqlite"))) {
+      return {
+        wakeup_reason: "invalid_agent",
+        agent_id: agentId,
+        cursor: afterSeq,
+        status: "failed",
+        error: `Unknown Codex agent_id: ${agentId}`,
+      };
+    }
+    return undefined;
+  }
 
   let latestActivity: AgentActivity | undefined;
   let latestStatus = "starting";
@@ -180,7 +209,21 @@ async function main() {
 
   const check = () => {
     const match = evaluate(stateDir, agentId, afterSeq, includeReport);
-    if (match) done(match);
+    if (match) { done(match); return; }
+    const dbAgent = readAgentFromDb(stateDir, agentId);
+    if (dbAgent && !["starting", "running", "needs_input"].includes(dbAgent.status) && dbAgent.settled >= dbAgent.generation) {
+      const meta = snapshotMetadata(stateDir, agentId, afterSeq);
+      done({
+        wakeup_reason: dbAgent.status === "idle" ? "completed" : dbAgent.status,
+        agent_id: agentId,
+        cursor: meta.maxSeq,
+        status: dbAgent.status,
+        result: dbAgent.last,
+        worktree_path: dbAgent.worktree?.path,
+        changes: dbAgent.last_changes,
+        activity: meta.latestActivity,
+      });
+    }
   };
 
   try {

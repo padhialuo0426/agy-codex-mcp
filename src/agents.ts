@@ -4,7 +4,7 @@ import { Codex, message, output, record } from "./codex.js";
 import { reapAgentProcesses, reapBridgeProcesses } from "./processes.js";
 import { State, busy, ownerAlive, ownerId, type Agent, type AgentMode, type Role } from "./state.js";
 import { ToolError, workspace, type Settings } from "./settings.js";
-import { appendStream, buildWatchCommand, removeStream, type AgentActivity, type StreamChanges, type StreamEvent } from "./streams.js";
+import { appendStream, removeStream, type AgentActivity, type StreamChanges, type StreamEvent } from "./streams.js";
 import { makeWorktree, planWorktree, readChanges, removePatch, removeWorktree, resolveInputPatch } from "./worktrees.js";
 
 const roles: Record<Role, string> = {
@@ -50,11 +50,14 @@ type SendArgs = {
   wait_seconds: number;
 };
 type ManageArgs = {
-  action: "status" | "list" | "changes" | "interrupt" | "close" | "cleanup";
+  action: "await" | "status" | "list" | "changes" | "interrupt" | "close" | "cleanup";
   agent_id?: string;
   path?: string;
   output_patch_path?: string;
   limit?: number;
+  after_seq?: number;
+  wait_seconds?: number;
+  include_reports?: boolean;
 };
 export type ProgressCallback = (elapsedSec: number, activity?: AgentActivity) => void;
 
@@ -75,6 +78,7 @@ export class Agents {
   private readonly deadlines = new Map<string, NodeJS.Timeout>();
   private readonly changing = new Set<string>();
   private readonly statusPolls = new Map<string, { lastAt: number; lastSeq: number; count: number }>();
+  private readonly waiters = new Map<string, Set<() => void>>();
   private stopping = false;
 
   constructor(private readonly settings: Settings) {
@@ -114,8 +118,7 @@ export class Agents {
       return {
         ...agent,
         cursor,
-        watch_command: buildWatchCommand(this.settings.state_dir, agent.agent_id, cursor),
-        recommended_notification_timeout_seconds: this.recommendedWatchTimeout(latest),
+        ...(busy(latest) ? { next_action: `Call codex_manage({ action: "await", agent_id: "${agent.agent_id}", after_seq: ${cursor} }) to wait reactively via MCP.` } : {}),
       };
     }
     return this.waitUntilSettled(agent.agent_id, args.wait_seconds, startCursor, signal, onProgress);
@@ -177,13 +180,12 @@ export class Agents {
       ...this.view(latest),
       ...(busy(latest) ? {
         cursor,
-        watch_command: buildWatchCommand(this.settings.state_dir, args.agent_id, cursor),
-        recommended_notification_timeout_seconds: this.recommendedWatchTimeout(latest),
+        next_action: `Call codex_manage({ action: "await", agent_id: "${args.agent_id}", after_seq: ${cursor} }) to wait reactively via MCP.`,
       } : {}),
     };
   }
 
-  async manage(args: ManageArgs) {
+  async manage(args: ManageArgs, signal?: AbortSignal, onProgress?: ProgressCallback) {
     if (args.action === "list") {
       return {
         agents: this.state.listRecent(args.limit ?? 20).map((agent) => {
@@ -209,6 +211,16 @@ export class Agents {
     if (!agentId) {
       throw new ToolError("agent_required", `Action '${args.action}' requires agent_id.`);
     }
+    if (args.action === "await") {
+      return this.awaitAgent(
+        agentId,
+        args.after_seq ?? 0,
+        args.wait_seconds ?? 60,
+        args.include_reports ?? true,
+        signal,
+        onProgress,
+      );
+    }
     if (args.action === "status") {
       const pending = this.settling.get(agentId);
       if (pending) await pending.catch(() => undefined);
@@ -223,7 +235,7 @@ export class Agents {
         const count = prev && now - prev.lastAt <= 60_000 && prev.lastSeq === cursor ? prev.count + 1 : 1;
         this.statusPolls.set(agentId, { lastAt: now, lastSeq: cursor, count });
         if (count >= 2) {
-          polling_warning = "Repeated status polling detected with no new events. Stop polling codex_manage(status); run watch_command in a background shell task and end your turn for zero-token wakeup.";
+          polling_warning = `Repeated status polling detected with no new events. Stop polling codex_manage(status); use codex_manage({ action: "await", agent_id: "${agentId}", after_seq: ${cursor} }) to wait reactively via MCP.`;
         }
       } else {
         this.statusPolls.delete(agentId);
@@ -235,8 +247,7 @@ export class Agents {
         ...(polling_warning ? { polling_warning } : {}),
         ...(busy(agent) ? {
           cursor,
-          watch_command: buildWatchCommand(this.settings.state_dir, agentId, cursor),
-          recommended_notification_timeout_seconds: this.recommendedWatchTimeout(agent),
+          next_action: `Call codex_manage({ action: "await", agent_id: "${agentId}", after_seq: ${cursor} }) to wait reactively via MCP.`,
         } : {}),
       };
     }
@@ -280,8 +291,48 @@ export class Agents {
     return this.lastSeq.get(agentId) ?? fallback;
   }
 
-  private recommendedWatchTimeout(agent: Agent): number {
-    return Math.min(3_600, Math.max(1_800, agent.max_turn_seconds ?? this.settings.max_turn_seconds));
+  private notifyWaiters(agentId: string) {
+    const listeners = this.waiters.get(agentId);
+    if (!listeners) return;
+    for (const wake of [...listeners]) wake();
+  }
+
+  private waitForChange(agentId: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      return Promise.reject(err);
+    }
+    if (timeoutMs <= 0) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let set = this.waiters.get(agentId);
+      if (!set) {
+        set = new Set();
+        this.waiters.set(agentId, set);
+      }
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        const current = this.waiters.get(agentId);
+        if (current) {
+          current.delete(onWake);
+          if (current.size === 0) this.waiters.delete(agentId);
+        }
+      };
+      const onWake = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      };
+      const timer = setTimeout(onWake, timeoutMs);
+      set.add(onWake);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   private emitEvent(
@@ -315,6 +366,7 @@ export class Agents {
       ...(extra?.worktree_path ? { worktree_path: extra.worktree_path } : {}),
       ...(extra?.changes ? { changes: extra.changes } : {}),
     });
+    this.notifyWaiters(agent.id);
     return seq;
   }
 
@@ -460,6 +512,110 @@ export class Agents {
     }
   }
 
+  private async evaluateAwait(agentId: string, afterSeq: number, includeReports: boolean) {
+    const current = this.state.require(agentId);
+    const active = ownerAlive(current.owner);
+    let events = this.state.eventsForAgent(agentId, afterSeq, 200);
+    const terminalKinds = new Set(["completed", "failed", "interrupted", "closed"]);
+    let terminals = events.filter((ev) => terminalKinds.has(ev.kind));
+    const settledOrDetached = !busy(current) || current.settled >= current.generation || !active;
+    if (terminals.length > 0 || settledOrDetached) {
+      const pending = this.settling.get(agentId);
+      if (pending) await pending.catch(() => undefined);
+      const aborting = this.pendingAbort.get(agentId);
+      if (aborting) await aborting.catch(() => 0);
+      const finalAgent = this.state.require(agentId);
+      events = this.state.eventsForAgent(agentId, afterSeq, 200);
+      terminals = events.filter((ev) => terminalKinds.has(ev.kind));
+      const unreadReports = events.filter((ev) => ev.kind === "report").map((ev) => ev.text);
+      const lastTerminal = terminals.at(-1);
+      const terminalKind = lastTerminal?.kind
+        ?? (!ownerAlive(finalAgent.owner) && busy(finalAgent) ? "interrupted" : finalAgent.status === "idle" ? "completed" : finalAgent.status);
+      const cursor = this.currentSeq(agentId, Math.max(afterSeq, events.at(-1)?.seq ?? afterSeq));
+      this.statusPolls.delete(agentId);
+      return {
+        wakeup_reason: terminalKind,
+        ...this.view(finalAgent),
+        cursor,
+        ...(terminalKind !== "closed" ? { status: terminalKind, session_closed: finalAgent.status === "closed" } : {}),
+        ...(finalAgent.last_changes ? { changes: finalAgent.last_changes } : {}),
+        ...(unreadReports.length ? { reports: unreadReports } : {}),
+      };
+    }
+
+    const unreadReports = events.filter((ev) => ev.kind === "report").map((ev) => ev.text);
+    const questions = events.filter((ev) => ev.kind === "question");
+    if (questions.length > 0) {
+      const latestQuestion = questions[questions.length - 1];
+      const resolved = events.some(
+        (ev) =>
+          (ev.kind === "answered" || ev.kind === "question_expired") &&
+          (ev.seq > latestQuestion.seq || (latestQuestion.question_id && ev.question_id === latestQuestion.question_id)),
+      );
+      if (!resolved && current.question) {
+        return {
+          wakeup_reason: "needs_input" as const,
+          requires_parent_answer: true,
+          ...this.view(current),
+          cursor: latestQuestion.seq,
+          ...(unreadReports.length ? { reports: unreadReports } : {}),
+          next_action: `Forward question to parent/user, then answer via codex_send({ agent_id: "${agentId}", text, mode: "answer", wait: false }).`,
+        };
+      }
+    }
+
+    if (includeReports && unreadReports.length > 0) {
+      const lastReport = events.filter((ev) => ev.kind === "report").at(-1)!;
+      return {
+        wakeup_reason: "report" as const,
+        ...this.view(current),
+        cursor: lastReport.seq,
+        report: unreadReports.join("\n\n"),
+        reports: unreadReports,
+        next_action: `Update progress, then call codex_manage({ action: "await", agent_id: "${agentId}", after_seq: ${lastReport.seq} }).`,
+      };
+    }
+    return undefined;
+  }
+
+  private async awaitAgent(
+    agentId: string,
+    afterSeq: number,
+    waitSeconds: number,
+    includeReports: boolean,
+    signal?: AbortSignal,
+    onProgress?: ProgressCallback,
+  ) {
+    this.state.require(agentId);
+    const startedAt = Date.now();
+    const deadline = startedAt + waitSeconds * 1_000;
+    let lastProgressAt = startedAt;
+    while (true) {
+      const match = await this.evaluateAwait(agentId, afterSeq, includeReports);
+      if (match) return match;
+      const now = Date.now();
+      if (now >= deadline) {
+        const latest = this.state.require(agentId);
+        const cursor = this.currentSeq(agentId, afterSeq);
+        return {
+          wakeup_reason: "timeout" as const,
+          still_running: busy(latest),
+          ...this.view(latest),
+          cursor,
+          ...(busy(latest) ? {
+            next_action: `Still running. Call codex_manage({ action: "await", agent_id: "${agentId}", after_seq: ${cursor} }) to keep waiting via MCP.`,
+          } : {}),
+        };
+      }
+      if (onProgress && now - lastProgressAt >= 15_000) {
+        lastProgressAt = now;
+        onProgress(Math.round((lastProgressAt - startedAt) / 1_000), this.state.require(agentId).activity);
+      }
+      const nextProgressIn = onProgress ? Math.max(50, lastProgressAt + 15_000 - Date.now()) : deadline - Date.now();
+      await this.waitForChange(agentId, Math.min(deadline - Date.now(), nextProgressIn), signal);
+    }
+  }
+
   private async waitUntilSettled(
     agentId: string,
     waitSeconds: number,
@@ -476,15 +632,18 @@ export class Agents {
       const current = this.state.require(agentId);
       const done = current.settled >= targetGen || !ownerAlive(current.owner);
       const needsInput = Boolean(current.question && ownerAlive(current.owner));
-      const timedOut = Date.now() >= deadline;
+      const now = Date.now();
+      const timedOut = now >= deadline;
       if (timedOut && !done && !needsInput) {
-        const cursor = this.currentSeq(agentId, startCursor);
+        const events = this.state.eventsForAgent(agentId, startCursor, 200);
+        const reports = events.filter((ev) => ev.kind === "report").map((ev) => ev.text);
+        const cursor = this.currentSeq(agentId, events.at(-1)?.seq ?? startCursor);
         return {
           ...this.view(current),
           still_running: true,
           cursor,
-          watch_command: buildWatchCommand(this.settings.state_dir, agentId, cursor),
-          recommended_notification_timeout_seconds: this.recommendedWatchTimeout(current),
+          ...(reports.length ? { reports } : {}),
+          next_action: `Still running. Call codex_manage({ action: "await", agent_id: "${agentId}", after_seq: ${cursor} }) to wait reactively via MCP.`,
         };
       }
       if (done || needsInput) {
@@ -495,7 +654,7 @@ export class Agents {
           if (aborting) await aborting.catch(() => 0);
         }
         const finalAgent = this.state.require(agentId);
-        const events = this.state.recentForAgents([agentId], startCursor, 30);
+        const events = this.state.eventsForAgent(agentId, startCursor, 200);
         const reports = events.filter((ev) => ev.kind === "report").map((ev) => ev.text);
         const cursor = this.currentSeq(agentId, events.at(-1)?.seq ?? startCursor);
         return {
@@ -505,16 +664,16 @@ export class Agents {
           ...(needsInput ? {
             requires_parent_answer: true,
             cursor,
-            watch_command: buildWatchCommand(this.settings.state_dir, agentId, cursor),
-            recommended_notification_timeout_seconds: this.recommendedWatchTimeout(finalAgent),
+            next_action: `Forward question to parent/user, then answer via codex_send({ agent_id: "${agentId}", text, mode: "answer", wait: false }).`,
           } : {}),
         };
       }
-      if (onProgress && Date.now() - lastProgressAt >= 15_000) {
-        lastProgressAt = Date.now();
+      if (onProgress && now - lastProgressAt >= 15_000) {
+        lastProgressAt = now;
         onProgress(Math.round((lastProgressAt - startedAt) / 1_000), current.activity);
       }
-      await delay(Math.min(150, Math.max(1, deadline - Date.now())), undefined, { signal });
+      const nextProgressIn = onProgress ? Math.max(50, lastProgressAt + 15_000 - Date.now()) : deadline - Date.now();
+      await this.waitForChange(agentId, Math.min(deadline - Date.now(), nextProgressIn), signal);
     }
   }
 
