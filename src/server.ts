@@ -50,8 +50,8 @@ function makeProgress(
 }
 
 function createServer() {
-  const server = new McpServer({ name: "agy-codex-mcp", version: "0.5.0" }, {
-    instructions: "Delegate coding tasks to local Codex without manual approvals, background shell watchers, or short-interval polling. Call codex_run (waits up to wait_seconds <= 120; returns result and diff when done, or still_running: true with cursor and next_action). For long tasks, keep awaiting reactively in-memory via codex_manage({ action: 'await', agent_id, after_seq, wait_seconds: 60 }) — wakes immediately on report_to_parent, ask_parent, or completion, and returns live activity cleanly on timeout (capped at 120s so MCP calls never hit host 180s deadlines). Use input_patch_file (absolute path) for patch files; input_patch accepts raw Git diff strings only. Worktree results automatically save full untruncated patches to changes.patch_file (or custom output_patch_path via codex_manage(action: 'changes')). Use codex_send to answer ask_parent questions (mode: 'answer' or 'auto'), steer live turns (mode: 'steer' or 'auto'), or follow up. Use codex_manage for await, status, list, changes, interrupt, close, and cleanup. Discover models with codex_models when requested.",
+  const server = new McpServer({ name: "agy-codex-mcp", version: "0.6.0" }, {
+    instructions: "Delegate coding tasks directly to local Codex via 4 MCP tools (no proxy subagent wrapper, no sidebar UI, no watch.js). Call codex_run directly (wait_seconds <= 120; use wait_seconds: 0 to launch 1-4 parallel tasks immediately). Await one or multiple Codex agents in a single call via codex_manage({ action: 'await', agent_id or agent_ids, after_seq, wait_seconds: 90 }) — wakes immediately on report_to_parent, ask_parent, or completion, and returns live activity cleanly on timeout (capped at 120s so MCP calls never hit host 180s deadlines). For 10+ minute builds/simulations, sleep at 0 tokens via native schedule() between await calls. Use input_patch_file (absolute path) for patch files; worktree results auto-save full diffs to changes.patch_file. Use codex_send for mode='answer', 'steer', 'followup', or 'auto'.",
   });
 
   server.registerTool("codex_run", {
@@ -95,10 +95,11 @@ function createServer() {
 
   server.registerTool("codex_manage", {
     title: "Manage Codex subagents",
-    description: "Await next report/question/completion via in-memory MCP events (await), inspect one-off status (status), list recent agents (list), read worktree diff/patch_file (changes), interrupt a turn (interrupt), close an agent (close), or purge old persisted threads/worktrees/patches (cleanup).",
+    description: "Await next report/question/completion across one or multiple Codex agents via in-memory MCP events (await), inspect one-off status (status), list recent agents (list), read worktree diff/patch_file (changes), interrupt a turn (interrupt), close an agent (close), or purge old persisted threads/worktrees/patches (cleanup).",
     inputSchema: z.strictObject({
       action: z.enum(["await", "status", "list", "changes", "interrupt", "close", "cleanup"]),
       agent_id: agent.optional(),
+      agent_ids: z.array(agent).min(1).max(16).optional().describe("List of Codex agent IDs to await concurrently in a single call for action='await'."),
       after_seq: z.number().int().min(0).default(0).optional().describe("Event cursor from previous codex_run/codex_send/await response for action='await'."),
       wait_seconds: z.number().int().min(0).max(120).default(60).optional().describe("Max seconds to block waiting for events on action='await' (default 60s, max 120s). Returns immediately on report, needs_input, or terminal state."),
       include_reports: z.boolean().default(true).optional().describe("Whether action='await' wakes immediately on interim report_to_parent events."),

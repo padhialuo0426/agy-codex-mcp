@@ -2,7 +2,24 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ToolError } from "./settings.js";
-import type { AgentActivity, StreamChanges } from "./streams.js";
+
+export type AgentActivity = {
+  kind: "command" | "file_change" | "thinking" | "waiting_input";
+  detail: string;
+  started_at: string;
+  steps: number;
+};
+
+export type AgentChanges = {
+  tracked: string;
+  untracked: string;
+  diff: string;
+  diff_truncated: boolean;
+  diff_stat?: string;
+  patch_file?: string;
+  base?: string;
+  worktree_path?: string;
+};
 
 export type AgentStatus = "starting" | "running" | "needs_input" | "idle" | "completed" | "failed" | "interrupted" | "closed";
 export type AgentMode = "read_only" | "worktree" | "workspace";
@@ -33,7 +50,7 @@ export type Agent = {
   question_timeout_seconds?: number;
   turn_started_at?: string;
   activity?: AgentActivity;
-  last_changes?: StreamChanges;
+  last_changes?: AgentChanges;
   parent?: string;
   depth: number;
   model?: string;

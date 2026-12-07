@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Codex, message, output, record } from "./codex.js";
 import { reapAgentProcesses, reapBridgeProcesses } from "./processes.js";
-import { State, busy, ownerAlive, ownerId, type Agent, type AgentMode, type Role } from "./state.js";
+import { State, busy, ownerAlive, ownerId, type Agent, type AgentActivity, type AgentChanges, type AgentMode, type Role } from "./state.js";
 import { ToolError, workspace, type Settings } from "./settings.js";
-import { appendStream, removeStream, type AgentActivity, type StreamChanges, type StreamEvent } from "./streams.js";
 import { makeWorktree, planWorktree, readChanges, removePatch, removeWorktree, resolveInputPatch } from "./worktrees.js";
 
 const roles: Record<Role, string> = {
@@ -52,6 +53,7 @@ type SendArgs = {
 type ManageArgs = {
   action: "await" | "status" | "list" | "changes" | "interrupt" | "close" | "cleanup";
   agent_id?: string;
+  agent_ids?: string[];
   path?: string;
   output_patch_path?: string;
   limit?: number;
@@ -59,6 +61,7 @@ type ManageArgs = {
   wait_seconds?: number;
   include_reports?: boolean;
 };
+type EventKind = "started" | "report" | "question" | "answered" | "question_expired" | "steered" | "completed" | "failed" | "interrupted" | "closed";
 export type ProgressCallback = (elapsedSec: number, activity?: AgentActivity) => void;
 
 function itemText(label: string, text: string) {
@@ -207,19 +210,32 @@ export class Agents {
     if (args.action === "cleanup") {
       return this.cleanupSettled();
     }
-    const agentId = args.agent_id;
-    if (!agentId) {
-      throw new ToolError("agent_required", `Action '${args.action}' requires agent_id.`);
-    }
     if (args.action === "await") {
+      if (args.agent_ids && args.agent_ids.length > 0) {
+        return this.awaitManyAgents(
+          [...new Set(args.agent_ids)],
+          args.after_seq ?? 0,
+          args.wait_seconds ?? 60,
+          args.include_reports ?? true,
+          signal,
+          onProgress,
+        );
+      }
+      if (!args.agent_id) {
+        throw new ToolError("agent_required", "Action 'await' requires agent_id or agent_ids.");
+      }
       return this.awaitAgent(
-        agentId,
+        args.agent_id,
         args.after_seq ?? 0,
         args.wait_seconds ?? 60,
         args.include_reports ?? true,
         signal,
         onProgress,
       );
+    }
+    const agentId = args.agent_id;
+    if (!agentId) {
+      throw new ToolError("agent_required", `Action '${args.action}' requires agent_id.`);
     }
     if (args.action === "status") {
       const pending = this.settling.get(agentId);
@@ -298,25 +314,26 @@ export class Agents {
   }
 
   private waitForChange(agentId: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    return this.waitForAnyChange([agentId], timeoutMs, signal);
+  }
+
+  private waitForAnyChange(agentIds: string[], timeoutMs: number, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) {
       const err = new Error("Aborted");
       err.name = "AbortError";
       return Promise.reject(err);
     }
-    if (timeoutMs <= 0) return Promise.resolve();
+    if (timeoutMs <= 0 || agentIds.length === 0) return Promise.resolve();
     return new Promise((resolve, reject) => {
-      let set = this.waiters.get(agentId);
-      if (!set) {
-        set = new Set();
-        this.waiters.set(agentId, set);
-      }
       const cleanup = () => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
-        const current = this.waiters.get(agentId);
-        if (current) {
-          current.delete(onWake);
-          if (current.size === 0) this.waiters.delete(agentId);
+        for (const id of agentIds) {
+          const current = this.waiters.get(id);
+          if (current) {
+            current.delete(onWake);
+            if (current.size === 0) this.waiters.delete(id);
+          }
         }
       };
       const onWake = () => {
@@ -330,21 +347,28 @@ export class Agents {
         reject(err);
       };
       const timer = setTimeout(onWake, timeoutMs);
-      set.add(onWake);
+      for (const id of agentIds) {
+        let set = this.waiters.get(id);
+        if (!set) {
+          set = new Set();
+          this.waiters.set(id, set);
+        }
+        set.add(onWake);
+      }
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
   private emitEvent(
     agent: Agent,
-    kind: StreamEvent["kind"],
+    kind: EventKind,
     text: string,
     extra?: {
       sqlKind?: string;
       questionId?: string;
       result?: string;
       worktree_path?: string;
-      changes?: StreamChanges;
+      changes?: AgentChanges;
       owner_pid?: number;
       statusOverride?: string;
       session_closed?: boolean;
@@ -352,20 +376,6 @@ export class Agents {
   ): number {
     const seq = this.state.event(agent, extra?.sqlKind ?? kind, text, extra?.questionId);
     this.lastSeq.set(agent.id, seq);
-    appendStream(this.settings.state_dir, agent.id, {
-      seq,
-      at: new Date().toISOString(),
-      kind,
-      status: extra?.statusOverride ?? agent.status,
-      ...(extra?.session_closed !== undefined ? { session_closed: extra.session_closed } : {}),
-      ...(extra?.owner_pid !== undefined ? { owner_pid: extra.owner_pid } : {}),
-      text,
-      ...(extra?.questionId ? { question_id: extra.questionId } : {}),
-      ...(agent.activity ? { activity: agent.activity } : {}),
-      ...(extra?.result !== undefined ? { result: extra.result } : {}),
-      ...(extra?.worktree_path ? { worktree_path: extra.worktree_path } : {}),
-      ...(extra?.changes ? { changes: extra.changes } : {}),
-    });
     this.notifyWaiters(agent.id);
     return seq;
   }
@@ -578,6 +588,88 @@ export class Agents {
     return undefined;
   }
 
+  private async awaitManyAgents(
+    agentIds: string[],
+    afterSeq: number,
+    waitSeconds: number,
+    includeReports: boolean,
+    signal?: AbortSignal,
+    onProgress?: ProgressCallback,
+  ) {
+    for (const id of agentIds) this.state.require(id);
+    const startedAt = Date.now();
+    const deadline = startedAt + waitSeconds * 1_000;
+    let lastProgressAt = startedAt;
+    const priority = (reason: string) => {
+      if (["completed", "failed", "interrupted", "closed"].includes(reason)) return 3;
+      if (reason === "needs_input") return 2;
+      return 1;
+    };
+    const buildSummary = () => agentIds.map((id) => {
+      const a = this.state.require(id);
+      const v = this.view(a);
+      return {
+        agent_id: id,
+        status: v.status,
+        elapsed_seconds: v.elapsed_seconds,
+        activity: v.activity,
+        ...(v.question ? { question: v.question } : {}),
+      };
+    });
+    const activeIds = () => agentIds.filter((id) => {
+      const a = this.state.require(id);
+      return busy(a) && ownerAlive(a.owner);
+    });
+
+    while (true) {
+      const matches: Array<Awaited<ReturnType<Agents["evaluateAwait"]>> & {}> = [];
+      for (const id of agentIds) {
+        const match = await this.evaluateAwait(id, afterSeq, includeReports);
+        if (match) matches.push(match);
+      }
+      if (matches.length > 0) {
+        matches.sort((a, b) => priority(String(b.wakeup_reason)) - priority(String(a.wakeup_reason)));
+        const primary = matches[0];
+        const maxCursor = Math.max(afterSeq, ...matches.map((m) => Number(m.cursor) || 0));
+        const remaining = activeIds();
+        return {
+          wakeup_reason: primary.wakeup_reason,
+          agent_id: primary.agent_id,
+          cursor: maxCursor,
+          event: primary,
+          events: matches,
+          active_agent_ids: remaining,
+          summary: buildSummary(),
+          ...(remaining.length > 0 ? {
+            next_action: `Remaining active (${remaining.length}). Call codex_manage({ action: "await", agent_ids: ${JSON.stringify(remaining)}, after_seq: ${maxCursor} }) or use schedule() for long builds.`,
+          } : {}),
+        };
+      }
+      const now = Date.now();
+      if (now >= deadline) {
+        const remaining = activeIds();
+        const maxCursor = Math.max(afterSeq, ...agentIds.map((id) => this.currentSeq(id, afterSeq)));
+        return {
+          wakeup_reason: "timeout" as const,
+          still_running: remaining.length > 0,
+          cursor: maxCursor,
+          active_agent_ids: remaining,
+          summary: buildSummary(),
+          ...(remaining.length > 0 ? {
+            next_action: `Still running (${remaining.length}). Call codex_manage({ action: "await", agent_ids: ${JSON.stringify(remaining)}, after_seq: ${maxCursor} }) or sleep via schedule() for long builds.`,
+          } : {}),
+        };
+      }
+      if (onProgress && now - lastProgressAt >= 15_000) {
+        lastProgressAt = now;
+        const firstActive = activeIds()[0];
+        onProgress(Math.round((lastProgressAt - startedAt) / 1_000), firstActive ? this.state.require(firstActive).activity : undefined);
+      }
+      const nextProgressIn = onProgress ? Math.max(50, lastProgressAt + 15_000 - Date.now()) : deadline - Date.now();
+      await this.waitForAnyChange(agentIds, Math.min(deadline - Date.now(), nextProgressIn), signal);
+    }
+  }
+
   private async awaitAgent(
     agentId: string,
     afterSeq: number,
@@ -692,7 +784,7 @@ export class Agents {
       }
       const settledAgent = this.state.find(agentId);
       if (!settledAgent) return;
-      let changes: StreamChanges | undefined;
+      let changes: AgentChanges | undefined;
       if (settledAgent.worktree) {
         try {
           changes = await readChanges(this.settings, settledAgent, { exportPatch: true });
@@ -816,7 +908,7 @@ export class Agents {
       this.lastSeq.delete(agent.id);
       this.lastReaped.delete(agent.id);
       this.statusPolls.delete(agent.id);
-      removeStream(this.settings.state_dir, agent.id);
+      try { rmSync(join(this.settings.state_dir, "streams", `${agent.id}.ndjson`), { force: true }); } catch { /* Ignore legacy stream file. */ }
       removePatch(this.settings.state_dir, agent.id);
       this.state.deleteAgent(agent.id);
       pruned_agents++;
@@ -1254,13 +1346,6 @@ export class Agents {
           steps: (agent.activity?.steps ?? 0) + 1,
         };
         this.state.save(agent);
-        appendStream(this.settings.state_dir, agent.id, {
-          seq: this.currentSeq(agent.id),
-          at: now,
-          kind: "activity",
-          status: agent.status,
-          activity: agent.activity,
-        });
       } else if (type === "fileChange") {
         const changes = Array.isArray(item.changes) ? item.changes.map(record) : [];
         const paths = changes.map((c) => message(c.path)).filter((p): p is string => Boolean(p)).slice(0, 3);
@@ -1274,13 +1359,6 @@ export class Agents {
           steps: (agent.activity?.steps ?? 0) + 1,
         };
         this.state.save(agent);
-        appendStream(this.settings.state_dir, agent.id, {
-          seq: this.currentSeq(agent.id),
-          at: now,
-          kind: "activity",
-          status: agent.status,
-          activity: agent.activity,
-        });
       }
     } else if (method === "item/completed") {
       const item = record(params.item);
@@ -1307,14 +1385,6 @@ export class Agents {
             this.state.save(agent);
             const seq = this.state.event(agent, "commentary", output(text, 2_000));
             this.lastSeq.set(agent.id, seq);
-            appendStream(this.settings.state_dir, agent.id, {
-              seq,
-              at: now,
-              kind: "activity",
-              status: agent.status,
-              text: output(text, 500),
-              activity: agent.activity,
-            });
           } else {
             agent.last = output(text);
             this.state.save(agent);
