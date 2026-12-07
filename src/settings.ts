@@ -19,7 +19,7 @@ const SettingsSchema = z.strictObject({
   extra_writable_roots: z.array(z.string()).default([]),
   persist_threads: z.boolean().default(false),
   allowed_models: z.array(z.string()).default([]),
-  max_parallel: z.number().int().min(1).max(8).default(4),
+  max_parallel: z.number().int().min(1).max(16).default(8),
   max_turn_seconds: z.number().int().min(10).max(14_400).default(600),
   question_timeout_seconds: z.number().int().min(1).max(3_600).default(900),
   max_depth: z.number().int().min(1).max(3).default(1),

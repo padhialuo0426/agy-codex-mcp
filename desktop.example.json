@@ -7,7 +7,7 @@
   "sandbox_network": true,
   "extra_writable_roots": [],
   "allowed_models": [],
-  "max_parallel": 4,
+  "max_parallel": 8,
   "max_depth": 1,
   "max_turn_seconds": 600,
   "question_timeout_seconds": 900

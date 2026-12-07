@@ -44,13 +44,13 @@ For quick analysis, reviews, or small edits, call `codex_run` directly (`wait_se
 
 Do NOT create `codex-runner` proxy subagents via `invoke_subagent`, do NOT run shell `watch.js`/`sleep`, and do NOT poll `codex_manage(status)` in a loop:
 
-1. **Launch (up to `max_parallel`, default `4` at a time)**: call `codex_run(..., wait_seconds: 0)` for each parallel Codex task and collect `[id1, id2, ...]` plus the earliest returned `cursor`.
+1. **Launch (up to `max_parallel`, default `8` at a time)**: call `codex_run(..., wait_seconds: 0)` for each parallel Codex task and collect `[id1, id2, ...]` plus the earliest returned `cursor`.
 2. **Await all active tasks in ONE call**:
    - `codex_manage({ action: "await", agent_ids: [id1, id2, ...], after_seq: cursor, wait_seconds: 90 })`
    - Wakes immediately when ANY agent emits `completed`/`failed`/`interrupted`, `needs_input`, or `report`, returning `events`, `active_agent_ids`, and `summary`.
 3. **Handle wakeups cleanly**:
    - `needs_input`: ask the user if needed, reply via `codex_send({ agent_id, text, mode: "answer", wait: false })`, then continue awaiting `active_agent_ids`.
-   - `completed` / `failed` / `interrupted`: process `event.result` and `event.changes.patch_file` (or call `codex_manage({ action: "changes", agent_id, output_patch_path })`), and continue awaiting any remaining `active_agent_ids` (or launch the next batch if you have > 4 tasks).
+   - `completed` / `failed` / `interrupted`: process `event.result` and `event.changes.patch_file` (or call `codex_manage({ action: "changes", agent_id, output_patch_path })`), and continue awaiting any remaining `active_agent_ids` (or launch the next batch if you have > 8 tasks).
    - Mid-run adjustments: call `codex_send({ agent_id, text, mode: "steer", wait: false })` anytime.
 4. **Long builds (10–60+ min, e.g. Vivado synthesis or full test suites)**:
    - If `await` returns `wakeup_reason: "timeout"` and `summary` shows a long-running command, use Antigravity's native `schedule(DurationSeconds: 180..300, Prompt: "Check remaining Codex agents ...")` and end your turn to sleep at **0 tokens**, then call `codex_manage({ action: "await", agent_ids: active_agent_ids, after_seq: cursor, wait_seconds: 60 })` when the timer fires.
