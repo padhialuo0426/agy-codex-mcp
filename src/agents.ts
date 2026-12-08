@@ -3,7 +3,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Codex, message, output, record } from "./codex.js";
-import { reapAgentProcesses, reapBridgeProcesses } from "./processes.js";
+import { reapAgentProcesses } from "./processes.js";
 import { State, busy, ownerAlive, ownerId, type Agent, type AgentActivity, type AgentChanges, type AgentMode, type Role } from "./state.js";
 import { ToolError, workspace, type Settings } from "./settings.js";
 import { makeWorktree, planWorktree, readChanges, removePatch, removeWorktree, resolveInputPatch } from "./worktrees.js";
@@ -98,7 +98,6 @@ export class Agents {
     if (this.stopping) return;
     this.stopping = true;
     this.recoverOwned();
-    void reapBridgeProcesses(this.codex.pid());
     this.codex.stop();
   }
 

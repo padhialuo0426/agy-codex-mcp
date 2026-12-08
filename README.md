@@ -8,7 +8,7 @@
 Antigravity 主代理（或 /swarm 成员）
         │  4 个 MCP 工具（stdio）
         ▼
-  agy-codex-mcp（单进程内存事件总线 + SQLite 状态 + worktree/补丁管理 + /proc 进程回收）
+  agy-codex-mcp（单进程内存事件总线 + SQLite 状态 + worktree/补丁管理 + Linux / macOS 进程回收）
         │  JSON-RPC（stdio）
         ▼
   codex app-server（ephemeral 线程、免审批、支持最多 max_parallel 路并行）
@@ -31,7 +31,7 @@ Antigravity 主代理（或 /swarm 成员）
 ## 会话不堆积与进程树回收
 
 - **不污染 ChatGPT Desktop 历史**：默认 `persist_threads: false`，所有子代理线程均以 `ephemeral: true` 启动，交付后（`keep_session` 默认 `false`）自动 `thread/unsubscribe` 并释放空工作树（保留有实际改动的 worktree 供主代理验收）。
-- **区分等待窗口与硬超时，绝不误杀长脚本**：`wait_seconds` 只是同步等待窗口；仅当到达硬上限 `max_turn_seconds`（最高 14400 秒）、显式 `interrupt`/`close`、`turn/completed`、Codex 异常断开或桥接退出时，才通过 `/proc` 环境标签（`AGY_CODEX_AGENT_ID` / `AGY_CODEX_BRIDGE_PID`）与父子进程树执行 `SIGTERM` → `SIGKILL` 进程回收。
+- **区分等待窗口与硬超时，绝不误杀长脚本**：`wait_seconds` 只是同步等待窗口；仅当到达硬上限 `max_turn_seconds`（最高 14400 秒）、显式 `interrupt`/`close`、`turn/completed`、Codex 异常断开或桥接退出时，才根据环境标签（`AGY_CODEX_AGENT_ID` / `AGY_CODEX_BRIDGE_PID`）与父子进程关系执行 `SIGTERM` → `SIGKILL`。Linux 使用 `/proc`，macOS 通过本机进程接口读取进程信息。
 
 ## 沙箱与免审批策略
 
@@ -44,6 +44,8 @@ Antigravity 主代理（或 /swarm 成员）
 仓库内置 [skills/codex-subagent/SKILL.md](skills/codex-subagent/SKILL.md)，可复制到 `~/.gemini/config/skills/codex-subagent/SKILL.md`。
 
 ## 安装与验证
+
+macOS 需要 Xcode Command Line Tools 提供的 Clang。`pnpm build` 会同时编译本机进程回收辅助程序。
 
 1. 在项目目录运行 `pnpm install --frozen-lockfile && pnpm build`。
 2. 复制 `desktop.example.json` 为 `desktop.json` 并修改 `state_dir` 等本机路径。

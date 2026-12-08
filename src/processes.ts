@@ -1,15 +1,38 @@
+import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
 type ProcEntry = {
   pid: number;
   state: string;
   ppid: number;
   pgid: number;
-  env: string;
+  start: string;
+  marked: boolean;
 };
 
-function readProcTable(): Map<number, ProcEntry> {
+function readDarwinProcTable(marker: string): Map<number, ProcEntry> {
+  const helper = fileURLToPath(new URL("./processes-darwin", import.meta.url));
+  const table = new Map<number, ProcEntry>();
+  let output: string;
+  try {
+    output = execFileSync(helper, [marker], { encoding: "utf8" });
+  } catch (error) {
+    console.error("agy-codex-mcp: macOS process scan failed:", (error as Error).message);
+    return table;
+  }
+  for (const line of output.trim().split("\n")) {
+    const match = /^(\d+) (\d+) (\d+) (\d+\.\d+) ([01])$/u.exec(line);
+    if (!match) continue;
+    const [, pid, ppid, pgid, start, marked] = match;
+    table.set(Number(pid), { pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), start, marked: marked === "1", state: "" });
+  }
+  return table;
+}
+
+function readProcTable(marker: string): Map<number, ProcEntry> {
+  if (process.platform === "darwin") return readDarwinProcTable(marker);
   const table = new Map<number, ProcEntry>();
   let entries: string[];
   try {
@@ -29,24 +52,20 @@ function readProcTable(): Map<number, ProcEntry> {
       const ppid = Number(fields[1]);
       const pgid = Number(fields[2]);
       if (!Number.isFinite(ppid) || !Number.isFinite(pgid)) continue;
-      let env = "";
+      const start = fields[19];
+      if (!start) continue;
+      let marked = false;
       try {
-        env = readFileSync(`/proc/${pid}/environ`, "utf8");
+        marked = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(marker);
       } catch {
         /* Process exited or unreadable environ; ppid graph still catches descendants. */
       }
-      table.set(pid, { pid, state, ppid, pgid, env });
+      table.set(pid, { pid, state, ppid, pgid, start, marked });
     } catch {
       /* Process exited while scanning. */
     }
   }
   return table;
-}
-
-function hasEnvVar(environ: string, key: string, value: string): boolean {
-  if (!environ) return false;
-  const needle = `${key}=${value}`;
-  return environ.split("\0").includes(needle);
 }
 
 function ancestorPids(table: Map<number, ProcEntry>, startPid: number): Set<number> {
@@ -89,7 +108,7 @@ function expandDescendants(table: Map<number, ProcEntry>, seeds: Iterable<number
 function signalMatches(
   table: Map<number, ProcEntry>,
   targets: Set<number>,
-  protectedPgids: Set<number>,
+  protectedPgids: ReadonlySet<number | undefined>,
   signal: NodeJS.Signals,
 ): Set<number> {
   const signaled = new Set<number>();
@@ -97,100 +116,72 @@ function signalMatches(
   for (const pid of targets) {
     const entry = table.get(pid);
     if (!entry || entry.state === "Z") continue;
-    signaled.add(pid);
-    if (entry.pgid > 1 && !protectedPgids.has(entry.pgid)) {
+    if (process.platform !== "darwin" && entry.pgid > 1 && !protectedPgids.has(entry.pgid)) {
       pgids.add(entry.pgid);
     }
   }
   for (const pgid of pgids) {
     try { process.kill(-pgid, signal); } catch { /* Already exited. */ }
   }
-  for (const pid of signaled) {
-    try { process.kill(pid, signal); } catch { /* Already exited. */ }
+  for (const pid of targets) {
+    const entry = table.get(pid);
+    if (!entry || entry.state === "Z") continue;
+    try {
+      process.kill(pid, signal);
+      signaled.add(pid);
+    } catch { /* Already exited or inaccessible. */ }
   }
   return signaled;
 }
 
-async function reapByMatcher(
-  matcher: (entry: ProcEntry, table: Map<number, ProcEntry>, protectedPids: Set<number>) => number[],
-  codexPid?: number,
-  includeCodexPid = false,
-  graceMs = 600,
+async function reapMatchingProcesses(
+  marker: string,
+  codexPid: number | undefined,
+  includeCodexPid: boolean,
+  graceMs: number,
 ): Promise<number> {
+  const initialTable = readProcTable(marker);
+  const codexStart = codexPid === undefined ? undefined : initialTable.get(codexPid)?.start;
+  const tracked = new Map<number, string>();
   const reaped = new Set<number>();
-  const initialTable = readProcTable();
-  const protectedPids = ancestorPids(initialTable, process.pid);
-  if (!includeCodexPid && codexPid) protectedPids.add(codexPid);
 
-  const protectedPgids = new Set<number>();
-  const selfPgid = initialTable.get(process.pid)?.pgid;
-  if (selfPgid && selfPgid > 1) protectedPgids.add(selfPgid);
-  if (!includeCodexPid && codexPid) {
-    const codexPgid = initialTable.get(codexPid)?.pgid;
-    if (codexPgid && codexPgid > 1) protectedPgids.add(codexPgid);
+  function scan(table: Map<number, ProcEntry>) {
+    const protectedPids = ancestorPids(table, process.pid);
+    const codex = codexPid === undefined ? undefined : table.get(codexPid);
+    const sameCodex = codex && codex.start === codexStart;
+    if (sameCodex && !includeCodexPid) protectedPids.add(codex.pid);
+    const protectedPgids = new Set([...protectedPids].map((pid) => table.get(pid)?.pgid));
+    const seeds = [...table.values()]
+      .filter((entry) => entry.state !== "Z" && (entry.marked || tracked.get(entry.pid) === entry.start))
+      .map((entry) => entry.pid);
+    if (sameCodex && includeCodexPid) seeds.push(codex.pid);
+    const targets = expandDescendants(table, seeds, protectedPids);
+    for (const pid of targets) tracked.set(pid, table.get(pid)!.start);
+    return { targets, protectedPgids };
   }
 
-  const firstSeeds = [];
-  for (const entry of initialTable.values()) {
-    firstSeeds.push(...matcher(entry, initialTable, protectedPids));
-  }
-  const firstTargets = expandDescendants(initialTable, firstSeeds, protectedPids);
-  if (firstTargets.size === 0) return 0;
-
-  for (const pid of signalMatches(initialTable, firstTargets, protectedPgids, "SIGTERM")) {
-    reaped.add(pid);
-  }
+  const initial = scan(initialTable);
+  if (initial.targets.size === 0) return 0;
+  for (const pid of signalMatches(initialTable, initial.targets, initial.protectedPgids, "SIGTERM")) reaped.add(pid);
 
   const deadline = Date.now() + graceMs;
-  while (Date.now() < deadline) {
-    await delay(100);
-    const check = readProcTable();
-    const stillAlive = [...firstTargets].some((pid) => {
-      const entry = check.get(pid);
-      return entry !== undefined && entry.state !== "Z";
-    });
-    if (!stillAlive) return reaped.size;
-  }
+  let table = initialTable;
+  let remaining = initial;
+  do {
+    await delay(Math.max(0, Math.min(100, deadline - Date.now())));
+    table = readProcTable(marker);
+    remaining = scan(table);
+    if (remaining.targets.size === 0) return reaped.size;
+  } while (Date.now() < deadline);
 
-  const finalTable = readProcTable();
-  const finalProtected = ancestorPids(finalTable, process.pid);
-  if (!includeCodexPid && codexPid) finalProtected.add(codexPid);
-  const finalSeeds = [...firstTargets].filter((pid) => {
-    const entry = finalTable.get(pid);
-    return entry !== undefined && entry.state !== "Z";
-  });
-  for (const entry of finalTable.values()) {
-    finalSeeds.push(...matcher(entry, finalTable, finalProtected));
-  }
-  const finalTargets = expandDescendants(finalTable, finalSeeds, finalProtected);
-  const killed = signalMatches(finalTable, finalTargets, protectedPgids, "SIGKILL");
-  for (const pid of killed) {
-    reaped.add(pid);
-  }
-  if (killed.size > 0) await delay(30);
+  for (const pid of signalMatches(table, remaining.targets, remaining.protectedPgids, "SIGKILL")) reaped.add(pid);
   return reaped.size;
 }
 
 export async function reapAgentProcesses(agentId: string, codexPid?: number, graceMs = 600): Promise<number> {
-  return reapByMatcher(
-    (entry) => (hasEnvVar(entry.env, "AGY_CODEX_AGENT_ID", agentId) ? [entry.pid] : []),
-    codexPid,
-    false,
-    graceMs,
-  );
+  return reapMatchingProcesses(`AGY_CODEX_AGENT_ID=${agentId}`, codexPid, false, graceMs);
 }
 
 export async function reapBridgeProcesses(codexPid?: number, graceMs = 600): Promise<number> {
-  const bridgePid = String(process.pid);
-  return reapByMatcher(
-    (entry) => {
-      const out: number[] = [];
-      if (hasEnvVar(entry.env, "AGY_CODEX_BRIDGE_PID", bridgePid)) out.push(entry.pid);
-      if (codexPid && entry.pid === codexPid) out.push(entry.pid);
-      return out;
-    },
-    codexPid,
-    true,
-    graceMs,
-  );
+  return reapMatchingProcesses(`AGY_CODEX_BRIDGE_PID=${process.pid}`, codexPid, true, graceMs);
 }

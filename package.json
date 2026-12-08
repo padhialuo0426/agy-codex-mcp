@@ -8,7 +8,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/build-darwin.mjs",
     "start": "node dist/server.js",
     "test": "pnpm build && node --test test/bridge.test.mjs",
     "test:live": "pnpm build && node --test test/live.test.mjs"

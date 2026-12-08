@@ -51,12 +51,18 @@ export class Codex extends EventEmitter {
   stop() {
     this.intentionalStop = true;
     const pid = this.child?.pid;
+    void reapBridgeProcesses(pid);
     if (pid) {
-      try { process.kill(-pid, "SIGTERM"); } catch { /* Already gone. */ }
-      void reapBridgeProcesses(pid);
+      try {
+        if (process.platform === "darwin") this.child?.kill("SIGTERM");
+        else process.kill(-pid, "SIGTERM");
+      } catch { /* Already gone. */ }
       const watchdog = setTimeout(() => {
         if (this.child?.pid === pid) {
-          try { process.kill(-pid, "SIGKILL"); } catch { /* Already gone. */ }
+          try {
+            if (process.platform === "darwin") this.child?.kill("SIGKILL");
+            else process.kill(-pid, "SIGKILL");
+          } catch { /* Already gone. */ }
         }
       }, 1_000);
       watchdog.unref();

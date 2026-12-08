@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ToolError } from "./settings.js";
@@ -65,6 +66,16 @@ export type AgentEvent = {
 export const busy = (agent: Agent) => ["starting", "running", "needs_input"].includes(agent.status);
 
 function processStart(pid: number) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return;
+  if (process.platform === "darwin") {
+    try {
+      const status = execFileSync("/bin/ps", ["-p", String(pid), "-o", "stat=", "-o", "lstart="], {
+        encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (status && !status.startsWith("Z")) return status.replace(/^\S+\s+/, "").trim().replaceAll(":", "-");
+    } catch { /* The process exited. */ }
+    return;
+  }
   try {
     const line = readFileSync(`/proc/${pid}/stat`, "utf8");
     const fields = line.slice(line.lastIndexOf(")") + 2).split(" ");
